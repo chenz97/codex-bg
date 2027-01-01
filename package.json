@@ -1,0 +1,14 @@
+{
+  "name": "codex-bg",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run a job in the background and wake the Codex session when it ends",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "install:codex": "node scripts/install.mjs",
+    "uninstall:codex": "node scripts/install.mjs --uninstall"
+  }
+}

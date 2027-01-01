@@ -1,0 +1,349 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { after, describe, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const CLI = path.resolve(import.meta.dirname, "../src/codex-bg.mjs");
+const INSTALL = path.resolve(import.meta.dirname, "../scripts/install.mjs");
+const THREAD = "00000000-0000-7000-8000-000000000001";
+const roots = [];
+after(() => roots.forEach((r) => fs.rmSync(r, { recursive: true, force: true })));
+
+// Records each call, then follows the plan: one "ok", "fail", "hang" or "noresume" per queue call.
+const FAKE_CODEX = `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path");
+const args = process.argv.slice(2), dir = __dirname;
+fs.appendFileSync(path.join(dir, "calls.jsonl"), JSON.stringify(args) + "\\n");
+if (args[0] !== "queue") process.exit(0);
+const plan = JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf8"));
+const step = plan.shift() ?? "ok";
+fs.writeFileSync(path.join(dir, "plan.json"), JSON.stringify(plan));
+if (step === "hang") { setTimeout(() => {}, 20000); return; }
+if (step === "fail") { console.error("boom"); process.exit(1); }
+if (step === "noresume") console.error("Warning: message was queued, but could not resume thread x: no daemon");
+console.log("Queued message m for thread t.");
+`;
+
+function setup(plan = []) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-bg-test-")));
+  roots.push(root);
+  const file = (name) => path.join(root, name);
+  fs.writeFileSync(file("fake-codex.cjs"), FAKE_CODEX, { mode: 0o755 });
+  fs.writeFileSync(file("osascript"), `#!/bin/sh\nshift 2\necho "$1" >> "${file("notifications")}"\n`, { mode: 0o755 });
+  fs.writeFileSync(file("plan.json"), JSON.stringify(plan));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_")));
+  Object.assign(env, {
+    CODEX_HOME: file("codex-home"),
+    CODEX_BG_JOBS_DIR: file("jobs"),
+    CODEX_BG_CODEX_BIN: file("fake-codex.cjs"),
+    CODEX_BG_OSASCRIPT: file("osascript"),
+    CODEX_BG_POLL_MS: "50",
+    CODEX_BG_RETRY_MS: "20,20,20",
+    CODEX_BG_KILL_GRACE_MS: "300",
+    CODEX_THREAD_ID: THREAD,
+  });
+  const lines = (name) => (fs.existsSync(file(name)) ? fs.readFileSync(file(name), "utf8").trim().split("\n") : []);
+  const t = {
+    root, env, file,
+    cli: (args, extra = {}) =>
+      new Promise((resolve) => {
+        execFile(process.execPath, [CLI, ...args], { env: { ...env, ...extra }, cwd: root }, (e, stdout, stderr) =>
+          resolve({ code: e ? e.code : 0, stdout, stderr }));
+      }),
+    start: async (...command) => {
+      const r = await t.cli(["run", "--name", "job", "--", ...command]);
+      assert.equal(r.code, 0, r.stderr);
+      return /Job ID: (\S+)/.exec(r.stdout)[1];
+    },
+    calls: () => lines("calls.jsonl").map((l) => JSON.parse(l)),
+    queued: () => t.calls().filter((c) => c[0] === "queue"),
+    text: (i = 0) => t.queued()[i][t.queued()[i].indexOf("--message") + 1],
+    notifications: () => lines("notifications"),
+    json: (...p) => JSON.parse(fs.readFileSync(file(path.join(...p)), "utf8")),
+    watchStatus: (id) => t.json("codex-home", "codex-bg", "watches", `${id}.json`).status,
+    settled: (id) => until(() => t.watchStatus(id) !== "watching"),
+  };
+  return t;
+}
+
+async function until(check, ms = 15_000) {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${check}`);
+    await sleep(25);
+  }
+}
+
+describe("codex-bg", { concurrency: 6 }, () => {
+  test("wakes the session once when a job succeeds", async () => {
+    const t = setup();
+    const id = await t.start("sh", "-c", "sleep 0.3; echo SECRET-LOG-TEXT");
+    const r = await t.cli(["watch", id]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /Registered/);
+    await t.settled(id);
+    await sleep(200);
+    assert.equal(t.queued().length, 1);
+    assert.equal(t.queued()[0][2], THREAD);
+    assert.match(t.text(), /succeeded, exit code 0/);
+    assert.match(t.text(), new RegExp(id));
+    assert.doesNotMatch(t.text(), /SECRET-LOG-TEXT/);
+    assert.match((await t.cli(["status", id])).stdout, /SECRET-LOG-TEXT/);
+    assert.match((await t.cli(["list"])).stdout, /wake-up: delivered/);
+  });
+
+  test("reports a non-zero exit, even when the job ended before watch", async () => {
+    const t = setup();
+    const id = await t.start("sh", "-c", "exit 7");
+    await until(() => fs.existsSync(t.file(`jobs/${id}/exit.json`)));
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.match(t.text(), /failed, exit code 7/);
+  });
+
+  test("reports the signal that killed the job", async () => {
+    const t = setup();
+    const id = await t.start("sh", "-c", "kill -9 $$");
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.match(t.text(), /killed by SIGKILL/);
+  });
+
+  test("after the runner is killed, still waits for the command itself", async () => {
+    const t = setup();
+    const id = await t.start("sh", "-c", "sleep 2; echo done > finished");
+    await t.cli(["watch", id]);
+    process.kill(t.json("jobs", id, "runner.json").pid, "SIGKILL");
+    await sleep(300);
+    assert.equal(t.queued().length, 0);
+    assert.match((await t.cli(["cancel", id])).stderr, /kill process group \d+/);
+    await t.settled(id);
+    assert.ok(fs.existsSync(t.file("finished")));
+    assert.match(t.text(), /exit code is unknown/);
+  });
+
+  test("fails at once when the command does not exist", async () => {
+    const r = await setup().cli(["run", "--", "no-such-command-xyz"]);
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /could not be started[\s\S]*ENOENT/);
+  });
+
+  test("cancel stops the whole process group and does not wake", async () => {
+    const t = setup();
+    const id = await t.start("sh", "-c", "trap '' TERM; sleep 30 & echo $! > child.pid; wait; sleep 30");
+    await t.cli(["watch", id]);
+    await until(() => fs.existsSync(t.file("child.pid")) && fs.readFileSync(t.file("child.pid"), "utf8").trim());
+    await t.cli(["cancel", id]);
+    await t.settled(id);
+    assert.equal(t.watchStatus(id), "cancelled");
+    assert.equal(t.queued().length, 0);
+    const child = Number(fs.readFileSync(t.file("child.pid"), "utf8"));
+    await until(() => { try { process.kill(child, 0); return false; } catch { return true; } });
+  });
+
+  test("cancel wins over a command that ends before the runner notices", async () => {
+    const t = setup();
+    const id = await t.start("sleep", "1");
+    await t.cli(["watch", id]);
+    fs.writeFileSync(t.file(`jobs/${id}/cancel`), "");
+    process.kill(t.json("jobs", id, "runner.json").childPid, "SIGKILL");
+    await t.settled(id);
+    assert.equal(t.watchStatus(id), "cancelled");
+    assert.equal(t.queued().length, 0);
+  });
+
+  test("drops a reminder whose retry comes after the job ended", async () => {
+    const t = setup(["fail"]);
+    t.env.CODEX_BG_RETRY_MS = "2500";
+    const id = await t.start("sleep", "2.5");
+    await t.cli(["watch", id, "--check-after", "1s"]);
+    await t.settled(id);
+    assert.equal(t.queued().length, 2);
+    assert.match(t.text(0), /still running/);
+    assert.match(t.text(1), /has ended/);
+  });
+
+  test("does not resend after a timeout, because the message may be stored", async () => {
+    const t = setup(["hang"]);
+    t.env.CODEX_BG_QUEUE_TIMEOUT_MS = "800";
+    const id = await t.start("true");
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.equal(t.queued().length, 1);
+    assert.equal(t.watchStatus(id), "unknown");
+    assert.equal(t.notifications().length, 1);
+  });
+
+  test("works with a relative CODEX_HOME", async () => {
+    const t = setup();
+    t.env.CODEX_HOME = "codex-home";
+    const id = await t.start("true");
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.equal(t.queued()[0][2], THREAD);
+    assert.equal(t.watchStatus(id), "delivered");
+  });
+
+  test("registers a job only once", async () => {
+    const t = setup();
+    const id = await t.start("sleep", "0.5");
+    const results = await Promise.all([t.cli(["watch", id]), t.cli(["watch", id]), t.cli(["watch", id])]);
+    assert.equal(results.filter((r) => /^Registered:/.test(r.stdout)).length, 1);
+    await t.settled(id);
+    await sleep(200);
+    assert.equal(t.queued().length, 1);
+  });
+
+  test("--check-after reminds once, then reports the end", async () => {
+    const t = setup();
+    const id = await t.start("sleep", "2.5");
+    await t.cli(["watch", id, "--check-after", "1s"]);
+    await t.settled(id);
+    assert.equal(t.queued().length, 2);
+    assert.match(t.text(0), /still running/);
+    assert.match(t.text(1), /has ended/);
+  });
+
+  test("retries a failed queue call", async () => {
+    const t = setup(["fail", "fail", "ok"]);
+    const id = await t.start("true");
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.equal(t.queued().length, 3);
+    assert.equal(t.watchStatus(id), "delivered");
+    assert.equal(t.notifications().length, 0);
+  });
+
+  test("gives up after the last retry and notifies the user", async () => {
+    const t = setup(["fail", "fail", "fail", "fail"]);
+    const id = await t.start("true");
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.equal(t.queued().length, 4);
+    assert.equal(t.watchStatus(id), "failed");
+    assert.equal(t.notifications().length, 1);
+  });
+
+  test("does not resend a stored message when only the resume failed", async () => {
+    const t = setup(["noresume"]);
+    const id = await t.start("true");
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.equal(t.queued().length, 1);
+    assert.equal(t.watchStatus(id), "queued");
+    assert.equal(t.notifications().length, 1);
+  });
+
+  // A process named "codex" that runs `watch` and then stays alive, like a real host.
+  async function withHost(t, id, { daemon, exitEarly }) {
+    fs.symlinkSync(process.execPath, t.file("codex"));
+    const script = `
+      const { execFileSync } = require("node:child_process"), fs = require("node:fs"), path = require("node:path");
+      if (${daemon}) {
+        const dir = path.join(process.env.CODEX_HOME, "app-server-daemon");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, "daemon.pid"), JSON.stringify({ pid: process.pid }));
+      }
+      execFileSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(CLI)}, "watch", ${JSON.stringify(id)}]);
+      console.log("ready");
+      ${exitEarly ? "" : "setTimeout(() => {}, 20000);"}`;
+    const host = spawn(t.file("codex"), ["-e", script], { env: t.env, stdio: ["ignore", "pipe", "inherit"] });
+    await new Promise((resolve) => host.stdout.once("data", resolve));
+    if (exitEarly) await new Promise((resolve) => (host.exitCode === null ? host.once("exit", resolve) : resolve()));
+    await t.settled(id);
+    host.kill();
+  }
+
+  test("resumes through the daemon when the daemon hosts the session", async () => {
+    const t = setup();
+    await withHost(t, await t.start("sleep", "1"), { daemon: true });
+    assert.deepEqual(t.calls()[0], ["app-server", "daemon", "start"]);
+    assert.ok(t.queued()[0].includes("--resume"));
+  });
+
+  test("does not resume while another Codex process hosts the session", async () => {
+    const t = setup();
+    await withHost(t, await t.start("sleep", "1"), { daemon: false });
+    assert.equal(t.calls().length, 1);
+    assert.ok(!t.queued()[0].includes("--resume"));
+  });
+
+  test("resumes once that other process is gone", async () => {
+    const t = setup();
+    await withHost(t, await t.start("sleep", "2"), { daemon: false, exitEarly: true });
+    assert.ok(t.queued()[0].includes("--resume"));
+  });
+
+  test("watch rejects bad input", async () => {
+    const t = setup();
+    for (const id of ["../../etc", "x", "20270101-000000-abcdeg", ""]) {
+      assert.equal((await t.cli(["watch", id])).code, 2, id);
+    }
+    assert.match((await t.cli(["watch", "20270101-000000-abcdef"])).stderr, /No such job/);
+    const id = await t.start("true");
+    assert.equal((await t.cli(["watch", id, "--check-after", "soon"])).code, 2);
+    assert.match((await t.cli(["watch", id], { CODEX_SANDBOX: "seatbelt" })).stderr, /outside the sandbox/);
+    assert.match((await t.cli(["watch", id], { CODEX_THREAD_ID: "" })).stderr, /CODEX_THREAD_ID/);
+  });
+
+  test("tampered job files cannot inject text into the message", async () => {
+    const t = setup();
+    const id = await t.start("sleep", "0.3");
+    const dir = t.file(`jobs/${id}`);
+    await until(() => fs.existsSync(path.join(dir, "exit.json")));
+    fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ name: "x\nEVIL", command: [], startedAt: "EVIL" }));
+    fs.writeFileSync(path.join(dir, "exit.json"), JSON.stringify({ code: "EVIL", signal: "SIG EVIL", endedAt: "EVIL" }));
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    assert.doesNotMatch(t.text(), /EVIL/);
+  });
+
+  test("refuses a jobs directory that others can access", async () => {
+    const t = setup();
+    fs.mkdirSync(t.file("jobs"));
+    fs.chmodSync(t.file("jobs"), 0o755);
+    assert.match((await t.cli(["run", "--", "true"])).stderr, /0700/);
+  });
+
+  test("installs, reinstalls and uninstalls", async () => {
+    const t = setup();
+    fs.mkdirSync(t.file("bin"));
+    fs.copyFileSync(t.file("fake-codex.cjs"), t.file("bin/codex"));
+    const env = { ...t.env, PATH: `${t.file("bin")}:${process.env.PATH}` };
+    const exec = (...args) => new Promise((resolve) => execFile(process.execPath, [INSTALL, ...args], { env }, (e, out, err) => resolve({ e, out, err })));
+    const bin = t.file("codex-home/codex-bg/codex-bg");
+    for (let i = 0; i < 2; i++) assert.equal((await exec()).e, null);
+    assert.ok(!fs.lstatSync(bin).isSymbolicLink());
+    assert.match(fs.readFileSync(bin, "utf8"), /^#!\/\S+\n/);
+    assert.equal(t.json("codex-home/codex-bg/config.json").codexBin, t.file("bin/codex"));
+    assert.ok(!fs.existsSync(t.file("codex-home/skills")) && !fs.existsSync(t.file("codex-home/AGENTS.md")));
+    assert.ok(fs.readFileSync(t.file("codex-home/rules/codex-bg.rules"), "utf8").includes(`[${JSON.stringify(bin)}, "watch"]`));
+
+    // Run the installed copy through the global command, below a directory that declares CommonJS.
+    fs.writeFileSync(t.file("codex-home/package.json"), '{"type":"commonjs"}');
+    const out = await new Promise((resolve) => execFile("codex-bg", ["run", "--", "sleep", "1.5"], { env, cwd: t.root }, (e, o) => resolve(o)));
+    const id = /Job ID: (\S+)/.exec(out)[1];
+    assert.ok(out.includes(`${bin} watch ${id}`)); // AGENTS.md relies on this matching the rule.
+    await t.cli(["watch", id]);
+    assert.match((await exec("--uninstall")).err, /等待唤醒/);
+
+    // A forced uninstall revokes the pending wake-up.
+    assert.equal((await exec("--uninstall", "--force")).e, null);
+    await until(() => fs.existsSync(t.file(`jobs/${id}/exit.json`)));
+    await sleep(500);
+    assert.equal(t.queued().length, 0);
+    assert.ok(!fs.existsSync(t.file("codex-home/codex-bg")));
+    assert.ok(!fs.lstatSync(t.file("bin/codex-bg"), { throwIfNoEntry: false }));
+
+    // Someone else's command of the same name is left alone.
+    fs.writeFileSync(t.file("bin/codex-bg"), "theirs");
+    const again = await exec();
+    assert.equal(again.e, null);
+    assert.match(again.err, /无法创建全局命令/);
+    assert.equal((await exec("--uninstall")).e, null);
+    assert.equal(fs.readFileSync(t.file("bin/codex-bg"), "utf8"), "theirs");
+  });
+});
