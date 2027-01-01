@@ -20,9 +20,17 @@ Codex 本轮
 ```sh
 git clone https://github.com/chenz97/codex-bg.git
 cd codex-bg
-npm run install:codex                                  # 安装程序和规则
-(echo; cat prompts/AGENTS.md) >> ~/.codex/AGENTS.md    # 告诉 Codex 何时用、怎么用
+npm run install:codex    # 安装程序和规则
 ```
+
+再把使用说明告诉 Codex：
+
+```sh
+(echo; cat prompts/AGENTS.md) >> ~/.codex/AGENTS.md
+```
+
+> [!IMPORTANT]
+> 这条命令会**修改你的全局 `~/.codex/AGENTS.md`**，在末尾追加一段说明，对所有项目的 Codex 会话生效。只需执行一次，重复执行会重复追加。只想在单个项目中使用，见[写入 AGENTS.md](#写入-agentsmd)。
 
 然后在新的 Codex 会话里直接说：
 
