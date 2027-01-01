@@ -15,6 +15,9 @@ Codex 本轮
 
 ## 快速开始
 
+> [!NOTE]
+> `main` 分支只支持 macOS。**Linux 用户请使用 `linux` 分支**，见 [Linux 安装](#linux-安装)。
+
 需要 macOS、Node.js ≥ 22、已登录的 Codex CLI。已在 Codex 0.180.0 上验证；`codex queue --resume` 从 0.166.0 开始提供。
 
 ```sh
@@ -35,6 +38,28 @@ npm run install:codex    # 安装程序和规则
 然后在新的 Codex 会话里直接说：
 
 > 后台跑完整测试，跑完后修复失败的用例。
+
+### Linux 安装
+
+Linux 版在 [`linux`](https://github.com/chenz97/codex-bg/tree/linux) 分支，直接克隆该分支：
+
+```sh
+git clone -b linux https://github.com/chenz97/codex-bg.git
+cd codex-bg
+npm run install:codex
+```
+
+已经克隆过仓库时，切换分支后重新安装：
+
+```sh
+git fetch origin
+git switch linux
+npm run install:codex
+```
+
+然后把 `linux` 分支的 `prompts/AGENTS.md` 写入 `~/.codex/AGENTS.md`，命令同上。它的内容与 `main` 不同，之前写入过 `main` 版的要先替换掉。
+
+Linux 沙箱的机制不同，任务的运行方式和限制也有区别，见该分支 README 的[“Linux 上的区别”](https://github.com/chenz97/codex-bg/blob/linux/README.md#linux-上的区别)。不支持原生 Windows 和 WSL1。
 
 ## 安装
 
