@@ -4,7 +4,7 @@
 
 ```
 Codex 本轮
- ├─ codex-bg run -- npm test     沙箱内：启动脱离会话的任务，立即返回任务 ID
+ ├─ codex-bg run -- npm test     沙箱内：启动任务，给出任务 ID
  ├─ codex-bg watch <任务ID>       沙箱外：启动监控进程，立即返回
  └─ 结束本轮
         … 任务结束 …
@@ -15,10 +15,12 @@ Codex 本轮
 
 ## 快速开始
 
-需要 macOS、Node.js ≥ 22、已登录的 Codex CLI。已在 Codex 0.180.0 上验证；`codex queue --resume` 从 0.166.0 开始提供。
+> 这是支持 Linux 的 `linux` 分支，同时也支持 macOS。
+
+需要 Linux 或 macOS、Node.js ≥ 22、已登录的 Codex CLI。已在 Codex 0.180.0 上验证；`codex queue --resume` 从 0.166.0 开始提供。
 
 ```sh
-git clone https://github.com/chenz97/codex-bg.git
+git clone -b linux https://github.com/chenz97/codex-bg.git
 cd codex-bg
 npm run install:codex    # 安装程序和规则
 ```
@@ -74,7 +76,7 @@ codex execpolicy check --rules ~/.codex/rules/codex-bg.rules -- ~/.codex/codex-b
 npm run uninstall:codex
 ```
 
-这会删除全局命令、`~/.codex/codex-bg/` 和 `~/.codex/rules/codex-bg.rules`。写入 `AGENTS.md` 的内容需要手动删除。还有任务等待唤醒时会拒绝卸载；改用 `npm run uninstall:codex -- --force` 可强制卸载，任务会继续运行，但不再唤醒会话。
+这会删除全局命令、`~/.codex/codex-bg/` 和 `~/.codex/rules/codex-bg.rules`。写入 `AGENTS.md` 的内容需要手动删除。还有任务等待唤醒时会拒绝卸载；改用 `npm run uninstall:codex -- --force` 可强制卸载，任务不再唤醒会话；在 macOS 上会继续运行，在 Linux 沙箱内则可能随会话卸载而终止。
 
 ## 使用
 
@@ -92,6 +94,24 @@ codex-bg cancel <任务ID>                       # 取消，不会唤醒会话
 `watch` 由 Codex 按 `run` 打印的完整路径执行，因为放行规则只认绝对路径；直接写 `codex-bg watch` 会留在沙箱内，并提示正确的命令。按名字放行会让 `PATH` 中的同名程序也能跳出沙箱，所以没有这样做。
 
 任务文件在 `/tmp/codex-bg-<uid>/<任务ID>/`，日志是其中的 `output.log`。`run` 的输出和唤醒通知都带有日志的完整路径，Codex 不需要事先知道这个位置。`/tmp` 由系统清理，重要结果应写到别处。
+
+## Linux 上的区别
+
+Codex 的 Linux 沙箱（bubblewrap）会在命令结束时杀掉沙箱里的所有进程，任务无法像在 macOS 上那样脱离会话。所以：
+
+- **`run` 会一直开着**，作为 Codex 的后台终端运行，直到任务结束。这是正常现象，停掉它就会停掉任务。
+- **监控进程会让会话保持加载**。否则没有客户端连接时，Codex 会在空闲约 60 秒后卸载会话，并杀掉其中的后台终端。任务结束并送达通知后，监控进程就会断开。
+
+在沙箱外运行的任务（会话使用 `danger-full-access`，或这条 `run` 已获准提权）没有这个限制，行为与 macOS 相同。
+
+沙箱内的任务因此比 macOS 上脆弱一些：
+
+- Codex daemon 重启或更新时，任务会被终止。会话会收到任务被终止或结果未知的通知，任务不会重跑。
+- 没有成功登记 `watch` 的任务，会在会话空闲约 60 秒且没有客户端连接时被终止。
+- 在 TUI 中停止后台终端，任务也会停止。
+- 会话由 `--no-daemon` 的 Codex 打开时，退出该 Codex 就会终止任务。
+
+Codex 的沙箱本身要能正常工作。Ubuntu 24.04 等系统可能限制普通用户创建沙箱，可以用 `codex sandbox -- true` 检查，报错时先按 Codex 文档解决。WSL1 和原生 Windows 不受支持。
 
 ## 配置
 
@@ -112,8 +132,9 @@ codex-bg cancel <任务ID>                       # 取消，不会唤醒会话
 ## 已知限制
 
 - 最近一轮被 Esc 中断的会话不会自动投递消息。消息会保留，等下一轮正常结束后执行。
+- Linux 上沙箱内的任务受 Codex daemon 影响，见 [Linux 上的区别](#linux-上的区别)。
 - 重启电脑后，任务和监控都会终止，不会重跑。
-- 唤醒命令超时或会话恢复失败时不会重发，避免同一任务触发两轮；此时会弹出 macOS 通知，请手动打开会话查看。
+- 唤醒命令超时或会话恢复失败时不会重发，避免同一任务触发两轮；此时会弹出桌面通知（Linux 需要 `notify-send`，没有则只记录在日志和 `codex-bg list` 中），请手动打开会话查看。
 - 会话由桌面 App 或 `--no-daemon` 的 Codex 打开时，消息由该进程自行领取，最多延迟约 10 秒；如果它已卸载会话，要等重新打开才执行。这种用法没有做过真实环境验证。
 - 无人值守时，新一轮照常消耗额度，需要你处理的审批会一直等待。
 
@@ -124,10 +145,18 @@ codex-bg cancel <任务ID>                       # 取消，不会唤醒会话
 单文件、零依赖，代码在 `src/codex-bg.mjs`，给 Codex 的使用说明在 `prompts/AGENTS.md`，安装脚本在 `scripts/install.mjs`。
 
 ```sh
-npm test
+npm test              # 单元测试，约 7 秒
+npm run test:linux    # Linux 端到端测试，需要 Docker，首次要下载约 500 MB
 ```
 
-测试使用临时目录和假的 `codex`，不消耗额度，也不影响已安装的版本。需要在 Codex 沙箱外运行，因为会调用 `ps`。
+两者都不消耗额度，也不影响已安装的版本。单元测试使用临时目录和假的 `codex`，要在 Codex 沙箱外运行。
+
+Linux 端到端测试在一次性容器里运行真实的 Codex、daemon 和沙箱，只有模型由 `test/linux/mock-model.mjs` 模拟。容器需要 `--privileged`，因为要在里面创建沙箱。下载慢时可以先用镜像源构建：
+
+```sh
+docker build -t codex-bg-linux-test -f test/linux/Dockerfile \
+  --build-arg APT_MIRROR=<Debian 镜像域名> --build-arg NPM_REGISTRY=<npm 镜像地址> .
+```
 
 ## 贡献
 

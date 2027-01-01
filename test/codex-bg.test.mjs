@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -33,6 +34,7 @@ function setup(plan = []) {
   const file = (name) => path.join(root, name);
   fs.writeFileSync(file("fake-codex.cjs"), FAKE_CODEX, { mode: 0o755 });
   fs.writeFileSync(file("osascript"), `#!/bin/sh\nshift 2\necho "$1" >> "${file("notifications")}"\n`, { mode: 0o755 });
+  fs.writeFileSync(file("notify-send"), `#!/bin/sh\nshift\necho "$1" >> "${file("notifications")}"\n`, { mode: 0o755 });
   fs.writeFileSync(file("plan.json"), JSON.stringify(plan));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("CODEX_")));
   Object.assign(env, {
@@ -40,6 +42,7 @@ function setup(plan = []) {
     CODEX_BG_JOBS_DIR: file("jobs"),
     CODEX_BG_CODEX_BIN: file("fake-codex.cjs"),
     CODEX_BG_OSASCRIPT: file("osascript"),
+    CODEX_BG_NOTIFY_SEND: file("notify-send"),
     CODEX_BG_POLL_MS: "50",
     CODEX_BG_RETRY_MS: "20,20,20",
     CODEX_BG_KILL_GRACE_MS: "300",
@@ -67,6 +70,16 @@ function setup(plan = []) {
     settled: (id) => until(() => t.watchStatus(id) !== "watching"),
   };
   return t;
+}
+
+/** Ended processes that a container's init has not reaped count as gone. */
+function gone(pid) {
+  try {
+    process.kill(pid, 0);
+    return process.platform === "linux" && / Z /.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+  } catch {
+    return true;
+  }
 }
 
 async function until(check, ms = 15_000) {
@@ -141,7 +154,7 @@ describe("codex-bg", { concurrency: 6 }, () => {
     assert.equal(t.watchStatus(id), "cancelled");
     assert.equal(t.queued().length, 0);
     const child = Number(fs.readFileSync(t.file("child.pid"), "utf8"));
-    await until(() => { try { process.kill(child, 0); return false; } catch { return true; } });
+    await until(() => gone(child));
   });
 
   test("cancel wins over a command that ends before the runner notices", async () => {
@@ -184,6 +197,75 @@ describe("codex-bg", { concurrency: 6 }, () => {
     await t.cli(["watch", id]);
     await t.settled(id);
     assert.equal(t.queued()[0][2], THREAD);
+    assert.equal(t.watchStatus(id), "delivered");
+  });
+
+  test("a terminated runner cleans up its process group and still wakes the session", async () => {
+    const t = setup();
+    const id = await t.start("sh", "-c", "(trap '' TERM; echo > ready; exec sleep 30) & echo $! > child.pid; wait");
+    await t.cli(["watch", id]);
+    await until(() => fs.existsSync(t.file("ready")));
+    process.kill(t.json("jobs", id, "runner.json").pid, "SIGTERM");
+    await t.settled(id);
+    assert.match(t.text(), /killed by SIGTERM/);
+    await until(() => gone(Number(fs.readFileSync(t.file("child.pid"), "utf8"))), 3000);
+  });
+
+  test("honours a cancellation that the runner did not live to record", async () => {
+    const t = setup();
+    const id = await t.start("sleep", "20");
+    await t.cli(["watch", id]);
+    const { pid, childPid } = t.json("jobs", id, "runner.json");
+    process.kill(pid, "SIGKILL");
+    fs.writeFileSync(t.file(`jobs/${id}/cancel`), "");
+    process.kill(childPid, "SIGKILL");
+    await t.settled(id);
+    assert.equal(t.watchStatus(id), "cancelled");
+    assert.equal(t.queued().length, 0);
+  });
+
+  const onlyLinux = { skip: process.platform !== "linux" && "Linux only" };
+
+  test("takes back an end notification when the heartbeat recovers", onlyLinux, async () => {
+    const t = setup(["fail"]);
+    Object.assign(t.env, { CODEX_BG_HEARTBEAT_TIMEOUT_MS: "400", CODEX_BG_RETRY_MS: "1500" });
+    const id = await t.start("sleep", "5");
+    const runner = t.json("jobs", id, "runner.json");
+    fs.writeFileSync(t.file(`jobs/${id}/runner.json`), JSON.stringify({ ...runner, pidNamespace: "another" }));
+    await t.cli(["watch", id]);
+    process.kill(runner.pid, "SIGSTOP");
+    await until(() => t.queued().length === 1);
+    process.kill(runner.pid, "SIGCONT");
+    await sleep(2000);
+    assert.equal(t.queued().length, 1);
+    assert.equal(t.watchStatus(id), "watching");
+    await t.settled(id);
+    assert.match(t.text(1), /succeeded, exit code 0/);
+  });
+
+  test("reconnects when the daemon accepts a connection but never answers", onlyLinux, async () => {
+    const t = setup();
+    t.env.CODEX_BG_HOLD_TIMEOUT_MS = "200";
+    fs.mkdirSync(t.file("codex-home/app-server-control"), { recursive: true });
+    let connections = 0;
+    const server = net.createServer((socket) => { connections++; socket.on("error", () => {}); });
+    await new Promise((resolve) => server.listen(t.file("codex-home/app-server-control/app-server-control.sock"), resolve));
+    const id = await t.start("sleep", "3");
+    fs.writeFileSync(t.file(`jobs/${id}/runner.json`), JSON.stringify({ ...t.json("jobs", id, "runner.json"), foreground: true }));
+    await t.cli(["watch", id]);
+    await t.settled(id);
+    server.close();
+    assert.ok(connections >= 2, `${connections} connections`);
+    assert.equal(t.watchStatus(id), "delivered");
+  });
+
+  test("survives the daemon socket being absent, as during a daemon restart", onlyLinux, async () => {
+    const t = setup();
+    t.env.CODEX_BG_HOLD_TIMEOUT_MS = "200";
+    const id = await t.start("sleep", "2");
+    fs.writeFileSync(t.file(`jobs/${id}/runner.json`), JSON.stringify({ ...t.json("jobs", id, "runner.json"), foreground: true }));
+    await t.cli(["watch", id]);
+    await t.settled(id);
     assert.equal(t.watchStatus(id), "delivered");
   });
 

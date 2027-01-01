@@ -4,9 +4,14 @@
 // `run` and the job itself stay inside Codex's sandbox. Only `watch` runs outside it, so
 // everything `watch` reads from the job directory is untrusted: it is validated, never
 // executed, and never copied into the wake-up message.
+//
+// On macOS a job detaches and outlives everything. Codex's Linux sandbox kills every process in
+// it when the command ends, so there a sandboxed `run` stays in the foreground as a Codex
+// background terminal, and the watcher keeps the session loaded so that the terminal survives.
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -23,14 +28,18 @@ const POLL_MS = Number(process.env.CODEX_BG_POLL_MS) || 2000;
 const RETRY_MS = (process.env.CODEX_BG_RETRY_MS || "3000,15000,60000").split(",").map(Number);
 const KILL_GRACE_MS = Number(process.env.CODEX_BG_KILL_GRACE_MS) || 10_000;
 const QUEUE_TIMEOUT_MS = Number(process.env.CODEX_BG_QUEUE_TIMEOUT_MS) || 60_000;
+const HOLD_TIMEOUT_MS = Number(process.env.CODEX_BG_HOLD_TIMEOUT_MS) || 15_000;
+const HEARTBEAT_TIMEOUT_MS = Number(process.env.CODEX_BG_HEARTBEAT_TIMEOUT_MS) || 20_000;
 const WATCH_RETENTION_MS = 30 * 24 * 3600_000;
+const LINUX = process.platform === "linux";
 
 const ID = /^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$/;
 const NAME = /^[\p{L}\p{N}._-]{1,64}$/u;
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const USAGE = `Usage:
-  codex-bg run [--name <name>] -- <command> [args...]   start a background job and return at once
+  codex-bg run [--name <name>] -- <command> [args...]   start a background job (stays open until
+                                                        the job ends in the Linux sandbox)
   codex-bg watch <job-id> [--check-after 30m]           wake this Codex session when the job ends
                                                         --check-after: also wake it once if the
                                                         job is still running after this time
@@ -75,6 +84,7 @@ function ensureJobsDir() {
 
 const jobDir = (id) => path.join(JOBS, id);
 const logPath = (id) => path.join(jobDir(id), "output.log");
+const heartbeatPath = (id) => path.join(jobDir(id), "heartbeat");
 const cancelPath = (id) => path.join(jobDir(id), "cancel");
 const watchPath = (id) => path.join(WATCHES, `${id}.json`);
 
@@ -83,15 +93,52 @@ function requireId(id) {
   return id;
 }
 
+// ---------- sandbox ----------
+
+/** Whether Codex's sandbox applies to this process. Only macOS announces it in the environment. */
+function isSandboxed() {
+  if (process.env.CODEX_SANDBOX) return true;
+  if (!LINUX) return false;
+  try {
+    // The sandbox's own init process, when it mounts a private /proc.
+    if (/^(bwrap|codex-linux-san)/.test(fs.readFileSync("/proc/1/comm", "utf8"))) return true;
+  } catch {}
+  try {
+    fs.accessSync(fs.existsSync(HOME) ? HOME : CODEX_HOME, fs.constants.W_OK);
+    return false;
+  } catch (e) {
+    return e.code !== "ENOENT";
+  }
+}
+
+/** Process IDs only mean something inside their own PID namespace. Empty on macOS. */
+function pidNamespace() {
+  try {
+    return LINUX ? fs.readlinkSync("/proc/self/ns/pid") : "";
+  } catch {
+    return "unknown";
+  }
+}
+
 // ---------- job state ----------
 
 function isAlive(pid) {
   if (!Number.isSafeInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    // A container's init may never reap ended processes; those still accept signals.
+    return !LINUX || !/^Z/.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1));
   } catch (e) {
     return e.code === "EPERM"; // Exists, but in another sandbox.
+  }
+}
+
+function isRunnerAlive(id, runner) {
+  if ((runner.pidNamespace ?? "") === pidNamespace()) return isAlive(runner.pid);
+  try {
+    return Math.abs(Date.now() - fs.lstatSync(heartbeatPath(id)).mtimeMs) < HEARTBEAT_TIMEOUT_MS;
+  } catch {
+    return false;
   }
 }
 
@@ -122,11 +169,14 @@ function readJob(id) {
   const done = finished();
   if (done) return done;
   const runner = readJson(path.join(jobDir(id), "runner.json"));
-  if (runner && isAlive(runner.pid)) return { ...base, state: "running" };
+  const foreground = runner?.foreground === true;
+  if (runner && isRunnerAlive(id, runner)) return { ...base, state: "running", foreground };
   // The command has its own process group and may outlive a killed runner.
-  if (runner && isAlive(runner.childPid)) return { ...base, state: "running", orphanPid: runner.childPid };
+  if (runner && (runner.pidNamespace ?? "") === pidNamespace() && isAlive(runner.childPid)) return { ...base, state: "running", orphanPid: runner.childPid };
   // The runner may have finished between the two checks above.
-  return finished() ?? { ...base, state: runner ? "lost" : "starting" };
+  const ended = finished();
+  if (ended || !runner) return ended ?? { ...base, state: "starting" };
+  return { ...base, state: fs.existsSync(cancelPath(id)) ? "cancelled" : "lost" };
 }
 
 function describe(job) {
@@ -169,6 +219,8 @@ async function run(args) {
   fs.mkdirSync(jobDir(id), { mode: 0o700 });
   writeAtomic(path.join(jobDir(id), "job.json"), { name, command, cwd: process.cwd(), startedAt: now.getTime() });
 
+  if (LINUX && isSandboxed()) return runner(id, { foreground: true });
+
   // `detached` calls setsid, so the job outlives this turn and the session being unloaded.
   spawn(process.execPath, [SELF, "__runner", id], { detached: true, stdio: "ignore" }).unref();
 
@@ -181,24 +233,32 @@ async function run(args) {
   if (job.state === "starting" || job.startFailed) {
     throw new Error(`The job could not be started. ${readTail(id) || "Check that the command exists."}`);
   }
+  printStarted(id, describe(job));
+}
+
+function printStarted(id, state, note = "") {
   console.log(`Job ID: ${id}
-State: ${describe(job)}
+State: ${state}
 Log: ${logPath(id)}
-Next, run this on its own, exactly as written:
+${note}Next, run this on its own, exactly as written:
 ${SELF} watch ${id}`);
 }
 
-async function runner(id) {
+/** Runs the job and records its result. In the foreground it also reports to the caller. */
+async function runner(id, { foreground = false } = {}) {
   const dir = jobDir(requireId(id));
   const { command, cwd } = readJson(path.join(dir, "job.json"));
   const log = fs.openSync(logPath(id), "a", 0o600);
   let cancelled = false;
+  let stopping = false;
   let finished = false;
   const finish = (result) => {
     if (finished) return;
     finished = true;
     writeAtomic(path.join(dir, "exit.json"), { ...result, cancelled, endedAt: Date.now() });
-    process.exit(0);
+    if (foreground && result.startFailed) console.error(`Error: The job could not be started. ${readTail(id)}`);
+    else if (foreground) console.log(`\nJob ${id} has ended: ${describe(readJob(id))}`);
+    process.exit(foreground && result.startFailed ? 1 : 0);
   };
 
   const child = spawn(command[0], command.slice(1), { cwd, detached: true, stdio: ["ignore", log, log] });
@@ -213,23 +273,37 @@ async function runner(id) {
     finish({ code: null, signal: null, startFailed: true });
   });
   child.on("exit", (code, signal) => {
-    if (cancelled || fs.existsSync(cancelPath(id))) killGroup("SIGKILL"); // Leave no stragglers behind.
+    if (stopping || fs.existsSync(cancelPath(id))) killGroup("SIGKILL"); // Leave no stragglers behind.
     finish({ code, signal });
   });
   if (!child.pid) return;
 
-  const cancel = () => {
-    if (cancelled) return;
-    cancelled = true;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
     killGroup("SIGTERM");
     setTimeout(() => killGroup("SIGKILL"), KILL_GRACE_MS);
   };
   process.on("SIGHUP", () => {});
-  process.on("SIGTERM", cancel);
-  process.on("SIGINT", cancel);
+  // Nobody asked to cancel the job in these cases, so the session still hears that it ended.
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
   // A marker file instead of a signal: the caller may be in a different sandbox.
-  setInterval(() => fs.existsSync(cancelPath(id)) && cancel(), Math.min(POLL_MS, 1000));
-  writeAtomic(path.join(dir, "runner.json"), { pid: process.pid, childPid: child.pid });
+  // Only the open file is touched later on, so replacing the path cannot redirect the updates.
+  const heartbeat = LINUX ? fs.openSync(heartbeatPath(id), "wx", 0o600) : null;
+  setInterval(() => {
+    if (heartbeat !== null) fs.futimesSync(heartbeat, new Date(), new Date());
+    if (!fs.existsSync(cancelPath(id))) return;
+    cancelled = true;
+    stop();
+  }, Math.min(POLL_MS, 1000));
+  writeAtomic(path.join(dir, "runner.json"), { pid: process.pid, childPid: child.pid, pidNamespace: pidNamespace(), foreground });
+  if (foreground) {
+    printStarted(id, "running", `This command stays open for as long as the job runs, and stopping it stops the job.
+Leave it in the background: do not wait for it, poll it or send it input.
+Without a registered watch, it may be killed about a minute after the session goes idle.
+`);
+  }
 }
 
 // ---------- watch ----------
@@ -242,6 +316,7 @@ function parseDuration(text) {
 
 /** Map of pid to { ppid, started, command } for every process. */
 function processTable() {
+  if (LINUX) return linuxProcessTable(); // `ps` is often missing in containers.
   const out = execFileSync("/bin/ps", ["-axo", "pid=,ppid=,lstart=,comm="], {
     encoding: "utf8",
     env: { LC_ALL: "C" },
@@ -251,6 +326,20 @@ function processTable() {
   for (const line of out.split("\n")) {
     const m = /^\s*(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d{4})\s+(.+)$/.exec(line);
     if (m) table.set(Number(m[1]), { ppid: Number(m[2]), started: m[3], command: m[4].trim() });
+  }
+  return table;
+}
+
+function linuxProcessTable() {
+  const table = new Map();
+  for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const end = stat.lastIndexOf(")"); // The name may itself contain parentheses.
+      const fields = stat.slice(end + 2).split(" ");
+      const argv0 = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0")[0]; // Programs can rename themselves.
+      table.set(Number(pid), { ppid: Number(fields[1]), started: fields[19], command: argv0 || stat.slice(stat.indexOf("(") + 1, end) });
+    } catch {} // It ended while we were reading.
   }
   return table;
 }
@@ -295,7 +384,7 @@ function watch(args) {
     if (args.length !== 3 || args[1] !== "--check-after") throw new UsageError("watch only accepts --check-after");
     checkAfterMs = parseDuration(args[2]);
   }
-  if (process.env.CODEX_SANDBOX) {
+  if (isSandboxed()) {
     throw new Error(`watch must run outside the sandbox. Run the next line on its own, exactly as written, without pipes, redirects, env vars or other commands:
 ${SELF} ${["watch", ...args].join(" ")}`);
   }
@@ -396,10 +485,112 @@ async function deliver(record, makeText) {
 }
 
 function notifyUser(text) {
+  if (LINUX) {
+    return new Promise((resolve) => {
+      execFile(process.env.CODEX_BG_NOTIFY_SEND || "notify-send", ["codex-bg", text], { timeout: 10_000 }, () => resolve());
+    });
+  }
   const script = 'on run argv\ndisplay notification (item 1 of argv) with title "codex-bg"\nend run';
   return new Promise((resolve) => {
     execFile(process.env.CODEX_BG_OSASCRIPT || "/usr/bin/osascript", ["-e", script, text], { timeout: 10_000 }, () => resolve());
   });
+}
+
+/**
+ * Keeps the session loaded in the daemon by staying subscribed to it. Without a subscriber, Codex
+ * unloads an idle session after a minute and kills its background terminals.
+ *
+ * This is a minimal WebSocket client: it sends two requests and then ignores everything except
+ * pings. Returns an object whose `closed` turns true when the connection is lost.
+ */
+function holdSession(threadId) {
+  // The published path is a symlink because the real one may be too long for a socket address.
+  // It is missing while the daemon restarts. That throws here, before anything needs cleaning up.
+  const socket = net.connect(fs.realpathSync(path.join(CODEX_HOME, "app-server-control", "app-server-control.sock")));
+  const deadline = setTimeout(() => end("timed out while subscribing"), HOLD_TIMEOUT_MS);
+  const hold = { closed: false, close: () => socket.destroy() };
+  const end = (reason) => {
+    clearTimeout(deadline);
+    if (hold.closed) return;
+    hold.closed = true;
+    log(`hold: ${reason}`);
+    socket.destroy();
+  };
+  const send = (opcode, payload) => {
+    const mask = randomBytes(4);
+    const size = payload.length < 126
+      ? Buffer.from([0x80 | payload.length])
+      : Buffer.from([0x80 | 126, payload.length >> 8, payload.length & 0xff]);
+    socket.write(Buffer.concat([Buffer.from([0x80 | opcode]), size, mask, payload.map((byte, i) => byte ^ mask[i % 4])]));
+  };
+  const request = (message) => send(1, Buffer.from(JSON.stringify(message)));
+
+  socket.on("error", (e) => end(e.message));
+  socket.on("close", () => end("connection closed"));
+  socket.write(`GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ${randomBytes(16).toString("base64")}\r\n\r\n`);
+
+  let upgraded = false;
+  let ready = false;
+  let buffer = Buffer.alloc(0);
+  let text = [];
+  let skip = 0;
+  socket.on("data", (chunk) => {
+    if (skip) {
+      const dropped = Math.min(skip, chunk.length);
+      skip -= dropped;
+      chunk = chunk.subarray(dropped);
+      if (!chunk.length) return;
+    }
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+    if (!upgraded) {
+      const headerEnd = buffer.indexOf("\r\n\r\n");
+      if (headerEnd < 0) return;
+      if (!/^HTTP\/1\.1 101/.test(buffer.toString("latin1", 0, 12))) return end("upgrade refused");
+      upgraded = true;
+      buffer = buffer.subarray(headerEnd + 4);
+      request({ id: 1, method: "initialize", params: { clientInfo: { name: "codex_bg", title: "codex-bg", version: "0.1.0" } } });
+    }
+    for (;;) {
+      if (buffer.length < 2) return;
+      const [first, second] = buffer;
+      let length = second & 0x7f;
+      let offset = 2;
+      if (length >= 126) {
+        offset = length === 126 ? 4 : 10;
+        if (buffer.length < offset) return;
+        length = length === 126 ? buffer.readUInt16BE(2) : Number(buffer.readBigUInt64BE(2));
+      }
+      const opcode = first & 0x0f;
+      if (ready && opcode < 8) {
+        // Session events are of no interest here, and some are large.
+        const available = Math.min(length, buffer.length - offset);
+        skip = length - available;
+        buffer = buffer.subarray(offset + available);
+        continue;
+      }
+      if (buffer.length < offset + length) return;
+      const payload = buffer.subarray(offset, offset + length);
+      buffer = buffer.subarray(offset + length);
+      if (opcode === 8) return end("closed by the daemon");
+      if (opcode === 9) send(10, payload);
+      if (opcode >= 8) continue;
+      text.push(payload);
+      if (!(first & 0x80)) continue;
+      const message = JSON.parse(Buffer.concat(text).toString("utf8"));
+      text = [];
+      if (message.method || ![1, 2].includes(message.id)) continue;
+      if (message.error) return end(`request refused: ${message.error.message}`);
+      if (message.id === 1) {
+        request({ method: "initialized" });
+        request({ id: 2, method: "thread/resume", params: { threadId, excludeTurns: true } });
+      } else {
+        ready = true;
+        clearTimeout(deadline);
+        log("hold: session is kept loaded");
+      }
+    }
+  });
+  return hold;
 }
 
 async function watcher(id) {
@@ -411,7 +602,9 @@ async function watcher(id) {
   const send = async (kind) => {
     const status = await deliver(record, () => {
       const job = readJob(id);
-      if (!registered() || (kind === "check" && job?.state !== "running")) return null;
+      if (!registered()) return null;
+      // A job can turn out to be alive after all once its heartbeat recovers.
+      if (kind === "check" ? job?.state !== "running" : job && !["exited", "lost"].includes(job.state)) return null;
       return message(id, record.name, job, kind);
     });
     log(`${kind}: ${status ?? "no longer needed"}`);
@@ -421,14 +614,46 @@ async function watcher(id) {
     return status;
   };
 
+  // A session hosted by another Codex process must not be loaded into the daemon as well.
+  let hold = null;
+  let holdRetryAt = 0;
+  const keepLoaded = (job) => {
+    if (!LINUX || !job.foreground || (hold && !hold.closed) || Date.now() < holdRetryAt) return;
+    holdRetryAt = Date.now() + POLL_MS * 5;
+    if (!shouldResume(record.host)) return;
+    try {
+      hold = holdSession(record.threadId);
+    } catch (e) {
+      log(`hold: ${e.message}`);
+    }
+  };
+
   let checkAt = record.checkAfterMs ? record.createdAt + record.checkAfterMs : Infinity;
   for (;;) {
-    if (!registered()) return log("registration revoked");
-    const job = readJob(id);
-    if (job?.state === "cancelled") return save("cancelled");
-    if (!job || job.state === "exited" || job.state === "lost") {
-      return save(await send("end"));
+    if (!registered()) {
+      hold?.close();
+      return log("registration revoked");
     }
+    let job = readJob(id);
+    if (LINUX && job?.state === "lost") {
+      // After the computer wakes from sleep, the heartbeat needs a moment to catch up.
+      await sleep(POLL_MS * 2);
+      job = readJob(id);
+    }
+    if (job?.state === "cancelled") {
+      hold?.close();
+      return save("cancelled");
+    }
+    if (!job || job.state === "exited" || job.state === "lost") {
+      const status = await send("end");
+      if (!status) {
+        await sleep(POLL_MS);
+        continue; // Cancelled, revoked or still running: decide again.
+      }
+      hold?.close(); // Only now, so the session stays loaded until it has the message.
+      return save(status);
+    }
+    keepLoaded(job);
     if (Date.now() >= checkAt) {
       checkAt = Infinity;
       await send("check");

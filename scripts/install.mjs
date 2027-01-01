@@ -117,6 +117,7 @@ function uninstall(force) {
 }
 
 try {
+  if (!["darwin", "linux"].includes(process.platform)) throw new Error(`不支持 ${process.platform}，只支持 macOS 和 Linux`);
   if (process.argv.includes("--uninstall")) uninstall(process.argv.includes("--force"));
   else install();
 } catch (e) {

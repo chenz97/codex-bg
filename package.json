@@ -8,6 +8,7 @@
   "engines": { "node": ">=22" },
   "scripts": {
     "test": "node --test test/*.test.mjs",
+    "test:linux": "docker build -t codex-bg-linux-test -f test/linux/Dockerfile . && docker run --rm --privileged codex-bg-linux-test",
     "install:codex": "node scripts/install.mjs",
     "uninstall:codex": "node scripts/install.mjs --uninstall"
   }
