@@ -68,7 +68,7 @@ codex execpolicy check --rules ~/.codex/rules/codex-bg.rules -- ~/.codex/codex-b
 
 ### 更新和卸载
 
-**更新**：修改源码，或 `node`、`codex` 的路径变化后，重新运行安装命令。`prompts/AGENTS.md` 有变化时，手动替换已写入的内容。
+**更新**：修改源码，或 `node`、`codex` 的路径变化后，重新运行安装命令。`prompts/AGENTS.md` 有变化时，手动替换已写入的内容。已在运行的任务和监控继续使用旧版代码，不受影响；由不支持重新安排检查的旧版登记的任务，要等结束后才用得上这项功能，期间尝试会报错说明。
 
 **卸载**：
 
@@ -90,6 +90,8 @@ codex-bg list
 codex-bg status <任务ID>                       # 状态和日志末尾
 codex-bg cancel <任务ID>                       # 取消，不会唤醒会话
 ```
+
+对已登记的任务再次执行 `watch <任务ID> --check-after <时间>`，会安排下一次检查：从当时重新计时，并取代尚未触发的检查时间。任务结束时仍只唤醒一次。只有登记该任务的会话可以这样做；不带 `--check-after` 的重复执行不改变任何设置。
 
 `watch` 由 Codex 按 `run` 打印的完整路径执行，因为放行规则只认绝对路径；直接写 `codex-bg watch` 会留在沙箱内，并提示正确的命令。按名字放行会让 `PATH` 中的同名程序也能跳出沙箱，所以没有这样做。
 

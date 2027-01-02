@@ -1,6 +1,7 @@
 // A scripted stand-in for the Responses API, so a real Codex can be tested without an account.
 // The user's message selects what "the model" does: `EXEC <json array of steps>` runs one shell
-// command per step, and a codex-bg notification is answered by reading the job's log.
+// command per step, and a codex-bg notification is answered by reading the job's log and, if the
+// job is still running, by scheduling another check with the command from the notification.
 import { appendFileSync } from "node:fs";
 import http from "node:http";
 
@@ -18,6 +19,8 @@ function reply(input) {
   const commands = text.startsWith("EXEC ")
     ? JSON.parse(text.slice(5))
     : [`cat ${/Log: (\S+)/.exec(text)[1]}`];
+  const again = /^(\/\S+\/codex-bg watch \S+ --check-after) 30m$/m.exec(text)?.[1];
+  if (!text.startsWith("EXEC ") && again) commands.push(`${again} 10s`);
   if (!outputs.length) log({ user: text });
   else log({ output: outputs.at(-1) });
   if (outputs.length >= commands.length) return { text: `DONE ${outputs.at(-1)}` };

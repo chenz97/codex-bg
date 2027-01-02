@@ -289,6 +289,73 @@ describe("codex-bg", { concurrency: 6 }, () => {
     assert.match(t.text(1), /has ended/);
   });
 
+  test("repeating watch with --check-after schedules another check", async () => {
+    const t = setup();
+    const id = await t.start("sleep", "5");
+    assert.match((await t.cli(["watch", id, "--check-after", "1s"])).stdout, /ends, and once in 1s if it is still running\./);
+    const { watcherPid } = t.json("codex-home", "codex-bg", "watches", `${id}.json`);
+    await until(() => t.queued().length === 1);
+    assert.ok(t.text(0).includes(`${CLI} watch ${id} --check-after 30m`));
+    const r = await t.cli(["watch", id, "--check-after", "1s"]);
+    assert.equal(r.code, 0, r.stderr);
+    assert.match(r.stdout, /^Check scheduled:/);
+    await t.settled(id);
+    assert.equal(t.json("codex-home", "codex-bg", "watches", `${id}.json`).watcherPid, watcherPid);
+    assert.equal(t.queued().length, 3);
+    assert.match(t.text(1), /still running/);
+    assert.match(t.text(2), /has ended/);
+  });
+
+  test("a new check time replaces the pending one, and a plain repeat keeps it", async () => {
+    const t = setup();
+    const [later, sooner] = [await t.start("sleep", "4"), await t.start("sleep", "4")];
+    await t.cli(["watch", later, "--check-after", "2s"]);
+    await t.cli(["watch", later, "--check-after", "1h"]);
+    await t.cli(["watch", sooner]);
+    await t.cli(["watch", sooner, "--check-after", "1s"]);
+    assert.match((await t.cli(["watch", sooner])).stdout, /already registered/);
+    await Promise.all([t.settled(later), t.settled(sooner)]);
+    const checks = t.queued().map((_, i) => t.text(i)).filter((text) => /still running/.test(text));
+    assert.equal(checks.length, 1);
+    assert.ok(checks[0].includes(sooner));
+    assert.equal(t.queued().length, 3);
+  });
+
+  test("drops a reminder that is rescheduled before its retry", async () => {
+    const t = setup(["fail"]);
+    t.env.CODEX_BG_RETRY_MS = "1500";
+    const id = await t.start("sleep", "4");
+    await t.cli(["watch", id, "--check-after", "1s"]);
+    await until(() => t.queued().length === 1);
+    await t.cli(["watch", id, "--check-after", "1h"]);
+    await t.settled(id);
+    assert.equal(t.queued().length, 2);
+    assert.match(t.text(1), /has ended/);
+  });
+
+  test("does not claim to schedule a check that no watcher would make", async () => {
+    const t = setup();
+    const id = await t.start("sleep", "3");
+    await t.cli(["watch", id]);
+    const again = (extra) => t.cli(["watch", id, "--check-after", "1s"], extra);
+    const other = await again({ CODEX_THREAD_ID: THREAD.replace(/1$/, "2") });
+    assert.equal(other.code, 1);
+    assert.match(other.stderr, /another session/);
+
+    // A registration written by a version whose watcher does not look for a new check time.
+    const file = t.file(`codex-home/codex-bg/watches/${id}.json`);
+    const { checkAt, ...old } = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify({ ...old, checkAfterMs: null }));
+    fs.renameSync(`${file}.tmp`, file); // The watcher must never see a partial file.
+    const r = await again();
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /older version[\s\S]*still be woken/);
+
+    await t.settled(id);
+    assert.equal(t.queued().length, 1);
+    assert.match((await again()).stdout, /already registered. Wake-up: delivered/);
+  });
+
   test("retries a failed queue call", async () => {
     const t = setup(["fail", "fail", "ok"]);
     const id = await t.start("true");

@@ -63,8 +63,8 @@ async function session(steps, execArgs = []) {
 }
 
 /** Starts a named job through the model and returns its codex-bg ID. */
-async function job(name, command, { watch = true, execArgs } = {}) {
-  await session([`codex-bg run --name ${name} -- sh -c '${command}'`, ...(watch ? ["$WATCH"] : [])], execArgs);
+async function job(name, command, { watch = true, checkAfter, execArgs } = {}) {
+  await session([`codex-bg run --name ${name} -- sh -c '${command}'`, ...(watch ? [`$WATCH${checkAfter ? ` --check-after ${checkAfter}` : ""}`] : [])], execArgs);
   const output = (await until(() => mockLog().find((e) => e.output?.includes(`/output.log`) && jobName(e.output) === name), 40, `${name} to start`)).output;
   return { id: /Job ID: (\S+)/.exec(output)[1], output };
 }
@@ -100,6 +100,14 @@ const scenarios = {
     await sleep(8000);
     assert.match(await list(id), /cancelled .*not needed/);
     assert.equal(wakeups(id).length, 0);
+  },
+  async "each check can schedule the next one, and the end still wakes once"() {
+    const { id } = await job("checked", "sleep 40", { checkAfter: "8s" });
+    await until(() => wakeups(id).some((text) => /has ended/.test(text)), 75, `the end of ${id}`);
+    await sleep(3000);
+    const checks = wakeups(id).filter((text) => /still running/.test(text));
+    assert.ok(checks.length >= 2, `${checks.length} checks`);
+    assert.equal(wakeups(id).length, checks.length + 1);
   },
   async "the job stays inside the sandbox"() {
     const { id } = await job("confined", "touch $HOME/escaped || echo blocked; touch /work/inside");
