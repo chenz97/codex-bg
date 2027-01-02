@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, test } from "node:test";
@@ -67,6 +69,72 @@ function setup(plan = []) {
     settled: (id) => until(() => t.watchStatus(id) !== "watching"),
   };
   return t;
+}
+
+/**
+ * A stand-in for the app-server daemon. `turn` is the latest turn of the session. `onSteer` gets the
+ * steered item and decides what happens to it; what it returns is the reply, and undefined means none.
+ */
+async function fakeDaemon(t, turn, onSteer) {
+  // Like Codex, keep the socket at a short path and link to it, because socket paths are limited.
+  const dir = fs.mkdtempSync("/tmp/cbg-");
+  roots.push(dir);
+  const daemon = { turn, items: [], steers: [], sockets: new Set(), legacy: false, closeBeforeSteer: false };
+  const handle = {
+    initialize: () => ({ result: {} }),
+    "thread/turns/list": () => ({ result: { data: daemon.turn ? [daemon.turn] : [] } }),
+    "thread/items/list": ({ cursor, limit }) => {
+      if (daemon.legacy) return { error: { code: -32601, message: "not supported for legacy threads" } };
+      const start = Number(cursor ?? 0);
+      const data = daemon.items.slice(start, start + limit).map((item) => ({ item }));
+      return { result: { data, nextCursor: start + limit < daemon.items.length ? String(start + limit) : null } };
+    },
+    "turn/steer": (params) => {
+      daemon.steers.push(params);
+      return onSteer(daemon, { type: "userMessage", clientId: params.clientUserMessageId });
+    },
+  };
+  const server = http.createServer().on("upgrade", (request, socket) => {
+    daemon.sockets.add(socket.on("error", () => {}));
+    const accept = createHash("sha1").update(`${request.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const frame = (first, body) => {
+      const header = Buffer.from(body.length < 126 ? [first, body.length] : [first, 126, body.length >> 8, body.length & 255]);
+      socket.write(Buffer.concat([header, body]));
+    };
+    let buffer = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 6) {
+        const start = (buffer[1] & 127) === 126 ? 4 : 2;
+        const size = start === 4 ? buffer.readUInt16BE(2) : buffer[1] & 127;
+        if (buffer.length < start + 4 + size) return;
+        const mask = buffer.subarray(start, start + 4);
+        const text = buffer.subarray(start + 4, start + 4 + size).map((byte, i) => byte ^ mask[i % 4]).toString();
+        const opcode = buffer[0] & 15;
+        buffer = buffer.subarray(start + 4 + size);
+        if (opcode !== 1) continue;
+        const { id, method, params } = JSON.parse(text);
+        const reply = id && handle[method](params);
+        if (!reply) continue;
+        // Mix in what a real server may send: a ping, a notification and a fragmented, padded reply.
+        frame(0x89, Buffer.from("hi"));
+        frame(0x81, Buffer.from('{"method":"thread/status/changed","params":{}}'));
+        const body = Buffer.from(JSON.stringify({ id, ...reply, padding: "x".repeat(200) }));
+        frame(0x01, body.subarray(0, 10));
+        const last = body.subarray(10);
+        if (daemon.closeBeforeSteer && method === "thread/items/list") {
+          // The reply and a close frame in one write, so that the client sees both at once.
+          socket.write(Buffer.concat([Buffer.from([0x80, 126, last.length >> 8, last.length & 255]), last, Buffer.from([0x88, 0])]));
+        } else frame(0x80, last);
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(path.join(dir, "s"), resolve));
+  server.unref();
+  fs.mkdirSync(t.file("codex-home/app-server-control"), { recursive: true });
+  fs.symlinkSync(path.join(dir, "s"), t.file("codex-home/app-server-control/app-server-control.sock"));
+  return daemon;
 }
 
 async function until(check, ms = 15_000) {
@@ -305,7 +373,7 @@ describe("codex-bg", { concurrency: 6 }, () => {
   });
 
   // A process named "codex" that runs `watch` and then stays alive, like a real host.
-  async function withHost(t, id, { daemon, exitEarly }) {
+  async function withHost(t, id, { daemon, exitEarly, options = [] }) {
     fs.symlinkSync(process.execPath, t.file("codex"));
     const script = `
       const { execFileSync } = require("node:child_process"), fs = require("node:fs"), path = require("node:path");
@@ -314,7 +382,7 @@ describe("codex-bg", { concurrency: 6 }, () => {
         fs.mkdirSync(dir, { recursive: true });
         fs.writeFileSync(path.join(dir, "daemon.pid"), JSON.stringify({ pid: process.pid }));
       }
-      execFileSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(CLI)}, "watch", ${JSON.stringify(id)}]);
+      execFileSync(${JSON.stringify(process.execPath)}, [${JSON.stringify(CLI)}, "watch", ...${JSON.stringify([id, ...options])}]);
       console.log("ready");
       ${exitEarly ? "" : "setTimeout(() => {}, 20000);"}`;
     const host = spawn(t.file("codex"), ["-e", script], { env: t.env, stdio: ["ignore", "pipe", "inherit"] });
@@ -333,7 +401,9 @@ describe("codex-bg", { concurrency: 6 }, () => {
 
   test("does not resume while another Codex process hosts the session", async () => {
     const t = setup();
+    const daemon = await fakeDaemon(t, { id: "turn-1", status: "inProgress" }, () => ({ result: {} }));
     await withHost(t, await t.start("sleep", "1"), { daemon: false });
+    assert.equal(daemon.steers.length, 0);
     assert.equal(t.calls().length, 1);
     assert.ok(!t.queued()[0].includes("--resume"));
   });
@@ -342,6 +412,113 @@ describe("codex-bg", { concurrency: 6 }, () => {
     const t = setup();
     await withHost(t, await t.start("sleep", "2"), { daemon: false, exitEarly: true });
     assert.ok(t.queued()[0].includes("--resume"));
+  });
+
+  const BUSY = { id: "turn-1", status: "inProgress" };
+  const accepted = { result: { turnId: BUSY.id } };
+
+  test("inserts the message into a turn in progress", async () => {
+    const t = setup();
+    const daemon = await fakeDaemon(t, BUSY, (d, item) => {
+      setTimeout(() => d.items.unshift(item), 300); // Read by the session only after a while.
+      return accepted;
+    });
+    const id = await t.start("true");
+    await withHost(t, id, { daemon: true });
+    assert.equal(t.watchStatus(id), "delivered");
+    assert.equal(t.queued().length, 0);
+    assert.equal(daemon.steers.length, 1);
+    const [{ threadId, expectedTurnId, input }] = daemon.steers;
+    assert.deepEqual([threadId, expectedTurnId], [THREAD, BUSY.id]);
+    assert.match(input[0].text, /succeeded, exit code 0[\s\S]*Resume your current work first/);
+  });
+
+  test("a check during a turn does not tell the session to end it", async () => {
+    const t = setup();
+    const daemon = await fakeDaemon(t, BUSY, (d, item) => (d.items.unshift(item), accepted));
+    const id = await t.start("sleep", "2.5");
+    await withHost(t, id, { daemon: true, options: ["--check-after", "1s"] });
+    assert.equal(t.queued().length, 0);
+    const texts = daemon.steers.map(({ input }) => input[0].text);
+    assert.equal(texts.length, 2);
+    assert.match(texts[0], /still running/);
+    assert.doesNotMatch(texts[0], /end the turn/);
+    assert.match(texts[1], /has ended/);
+  });
+
+  test("a check that the session has not read yet does not hide the end of the job", async () => {
+    const t = setup();
+    // Like a turn that waits for an approval: it accepts messages but reads none until it goes on.
+    const daemon = await fakeDaemon(t, BUSY, (d, item) => {
+      if (d.steers.length === 2) d.items.unshift(item);
+      return accepted;
+    });
+    const id = await t.start("sleep", "2.5");
+    await withHost(t, id, { daemon: true, options: ["--check-after", "1s"] });
+    assert.equal(daemon.steers.length, 2);
+    assert.match(daemon.steers[1].input[0].text, /has ended/);
+    assert.equal(t.queued().length, 0);
+    assert.equal(t.watchStatus(id), "delivered");
+  });
+
+  test("finds a message that many later items have pushed down", async () => {
+    const t = setup();
+    await fakeDaemon(t, BUSY, (d, item) => {
+      d.items = [...Array.from({ length: 70 }, () => ({ type: "agentMessage", text: "x".repeat(500) })), item];
+      d.turn = { ...BUSY, status: "completed" };
+      return accepted;
+    });
+    const id = await t.start("true");
+    await withHost(t, id, { daemon: true });
+    assert.equal(t.watchStatus(id), "delivered");
+    assert.equal(t.queued().length, 0);
+  });
+
+  test("queues the message when it cannot be inserted", async () => {
+    const refuse = () => ({ error: { code: -32600, message: "no active turn to steer" } });
+    const interrupt = (d) => {
+      setTimeout(() => { d.turn = { ...BUSY, status: "interrupted" }; }, 200);
+      return accepted;
+    };
+    const moveOn = (d) => {
+      d.turn = { id: "turn-2", status: "inProgress" };
+      return accepted;
+    };
+    const cases = [
+      ["idle", { ...BUSY, status: "completed" }, refuse, 0],
+      ["no turns", null, refuse, 0],
+      ["refused", BUSY, refuse, 1],
+      ["interrupted before reading it", BUSY, interrupt, 1],
+      ["ended, and another turn began", BUSY, moveOn, 1],
+      ["legacy session", BUSY, refuse, 0, { legacy: true }],
+      ["closed before sending", BUSY, refuse, 0, { closeBeforeSteer: true }],
+    ];
+    await Promise.all(cases.map(async ([name, turn, onSteer, steers, options]) => {
+      const t = setup();
+      const daemon = Object.assign(await fakeDaemon(t, turn, onSteer), options);
+      const id = await t.start("true");
+      await withHost(t, id, { daemon: true });
+      assert.equal(daemon.steers.length, steers, name);
+      assert.equal(t.queued().length, 1, name);
+      assert.doesNotMatch(t.text(), /current work/, name);
+      assert.equal(t.watchStatus(id), "delivered", name);
+    }));
+  });
+
+  test("does not queue a message that may have been inserted", async () => {
+    const lose = (d) => {
+      for (const socket of d.sockets) socket.destroy();
+    };
+    await Promise.all([["no reply", () => undefined], ["connection lost", lose]].map(async ([name, onSteer]) => {
+      const t = setup();
+      t.env.CODEX_BG_RPC_TIMEOUT_MS = "800";
+      await fakeDaemon(t, BUSY, onSteer);
+      const id = await t.start("true");
+      await withHost(t, id, { daemon: true });
+      assert.equal(t.watchStatus(id), "unknown", name);
+      assert.equal(t.queued().length, 0, name);
+      assert.equal(t.notifications().length, 1, name);
+    }));
   });
 
   test("watch rejects bad input", async () => {
